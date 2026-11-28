@@ -234,7 +234,7 @@ If you skipped the CV step, you only see: `No CV saved. Paste your CV first.`
 npm run serve:http      # 127.0.0.1:8787 by default
 ```
 
-- `GET /health` — list tools exposed on this bridge
+- `GET /health` — liveness (`status: up`); tool names only with valid `Authorization: Bearer`
 - `POST /call` — `{"name","arguments"}`
 
 Use `JOB_MCP_ALL_TOOLS=1` for the Chrome extension. See [`src/http.ts`](./src/http.ts).
@@ -388,7 +388,8 @@ Optional outbound calls only if **you** configure them (OpenAI, Anthropic, Ollam
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `JOB_MCP_HTTP_PORT` | `8787` | Loopback bridge port |
-| `JOB_MCP_HTTP_TOKEN` | — | Optional bearer token for `/call` |
+| `JOB_MCP_HTTP_TOKEN` | — | Bearer token for `/call`, `/settings`, and detailed `/health` when set |
+| `JOB_MCP_HTTP_REQUIRE_AUTH` | unset | `1` = refuse to start without `JOB_MCP_HTTP_TOKEN` (use with `cloudflared`) |
 | `JOB_MCP_CV_DIRS` | — | Extra folders for `parse_cv` reads |
 
 ### AI and Pro (power tools only)

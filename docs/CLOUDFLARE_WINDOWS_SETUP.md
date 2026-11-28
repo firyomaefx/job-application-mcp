@@ -31,9 +31,17 @@ npm run serve:http
 
 Or use the **desktop app** (sets auto-apply + full tools).
 
-## 3. Optional: expose bridge via Tunnel
+## 3. Optional: expose bridge via Tunnel (discouraged)
 
-For remote debugging only (Worker sync does **not** require inbound tunnel):
+Worker sync does **not** need an inbound tunnel. Use this only for remote debugging.
+
+```powershell
+$env:JOB_MCP_HTTP_TOKEN="<long-random>"
+$env:JOB_MCP_HTTP_REQUIRE_AUTH="1"
+# Bridge will not start without JOB_MCP_HTTP_TOKEN when REQUIRE_AUTH=1
+```
+
+Then:
 
 ```powershell
 cloudflared tunnel create job-mcp
@@ -42,7 +50,7 @@ cloudflared tunnel route dns job-mcp api.yourdomain.com
 cloudflared service install
 ```
 
-Protect with Cloudflare Access or rely on `JOB_MCP_HTTP_TOKEN`.
+Configure **Cloudflare Access** on `api.yourdomain.com` (identity policy) **and** keep the bridge bearer token. Access alone does not protect loopback if the tunnel is misconfigured; the token alone is exposed on a public hostname without Access.
 
 ## 4. Sync agent (scheduled task)
 

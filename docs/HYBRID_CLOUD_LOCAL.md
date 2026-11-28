@@ -87,11 +87,15 @@ Auth: **Cloudflare Access** or shared **Bearer** (same pattern as `JOB_MCP_HTTP_
 
 Do **not** run Playwright or JobSpy on Workers — only buffer and proxy.
 
-### C. Tunnel (`cloudflared` on Windows)
+### C. Tunnel (`cloudflared` on Windows) — optional, high risk
 
-- Public hostname: e.g. `api.jobs.yourdomain.com` → `http://127.0.0.1:8787`
-- Install as Windows service (NSSM or `cloudflared service install`)
-- Bridge keeps `JOB_MCP_HTTP_TOKEN`; Worker adds **second** token for edge→laptop calls if needed
+**Default hybrid sync does not need an inbound tunnel** (`edge-sync.mjs` polls the public Worker).
+
+If you still publish the loopback bridge:
+
+1. Set a long random `JOB_MCP_HTTP_TOKEN` and `JOB_MCP_HTTP_REQUIRE_AUTH=1` (bridge refuses to start without a token).
+2. Put **Cloudflare Access** in front of the tunnel hostname (bearer alone is not enough for a public URL — tunnel traffic hits the bridge as `127.0.0.1`, so IP checks cannot distinguish it from local callers).
+3. Without both Access and a token, internet clients could reach `POST /call` and `POST /settings`; `GET /health` only lists tools when the bearer is valid.
 
 ### D. Laptop supervision
 
@@ -100,7 +104,7 @@ Do **not** run Playwright or JobSpy on Workers — only buffer and proxy.
 | `cloudflared` | Tunnel |
 | HTTP bridge | `npm run serve:http` or Electron desktop (already forks bridge) |
 | Playwright worker | On demand or after `start_campaign` |
-| Optional sync agent | Polls Cloudflare Worker when tunnel is up |
+| Sync agent (`edge:sync`) | Polls the public Worker API (no tunnel required) |
 
 Register for **auto-restart on boot** (Task Scheduler / NSSM).
 
@@ -131,7 +135,8 @@ Long work stays **async**: ingest returns immediately; `parse_resume` / `search_
 
 - Résumés and applications remain on disk under `JOB_MCP_DATA_DIR` (laptop).
 - R2 is a **transit buffer** — define retention (e.g. delete object after laptop ACK + 7 days).
-- Encrypt R2 at rest (Cloudflare default); Access on Pages and Worker routes.
+- Encrypt R2 at rest (Cloudflare default); **Cloudflare Access** on Pages, Worker, and **any tunnel hostname** that reaches the HTTP bridge.
+- Bridge: `JOB_MCP_HTTP_TOKEN` + `JOB_MCP_HTTP_REQUIRE_AUTH=1` before `cloudflared`; `/health` tool enumeration requires the same bearer as `/call`.
 - Align with AGPL/local-first: **edge code open**; no requirement to use paid Cloudflare beyond what you choose.
 
 ## Implementation phases
