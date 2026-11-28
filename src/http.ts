@@ -30,7 +30,15 @@ import {
 } from "./store/settings.js";
 
 const PORT = Number(process.env.JOB_MCP_HTTP_PORT ?? 8787);
-const TOKEN = process.env.JOB_MCP_HTTP_TOKEN; // optional shared secret
+
+function bridgeToken(): string | undefined {
+  return process.env.JOB_MCP_HTTP_TOKEN;
+}
+
+/** When set, refuse to start without a bearer token (e.g. cloudflared tunnel to the bridge). */
+function bridgeRequireAuth(): boolean {
+  return process.env.JOB_MCP_HTTP_REQUIRE_AUTH === "1";
+}
 
 interface BridgeResponse {
   ok: boolean;
@@ -87,10 +95,14 @@ function send(res: ServerResponse, status: number, payload: BridgeResponse, req?
 }
 
 function authorized(req: IncomingMessage): boolean {
-  if (!TOKEN) return true;
+  const token = bridgeToken();
+  if (!token) {
+    // Tunnel requests arrive as loopback — require an explicit token when locked down.
+    return !bridgeRequireAuth();
+  }
   const header = req.headers["authorization"] ?? "";
   // Constant-time compare so a shared secret on loopback isn't leaked via timing.
-  return safeEqual(header, `Bearer ${TOKEN}`);
+  return safeEqual(header, `Bearer ${token}`);
 }
 
 export async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -101,10 +113,11 @@ export async function handle(req: IncomingMessage, res: ServerResponse): Promise
   }
 
   if (req.url === "/health" && req.method === "GET") {
-    send(res, 200, {
-      ok: true,
-      data: { tools: listedTools().map((t) => t.name) },
-    }, req);
+    const data: { status: string; tools?: string[] } = { status: "up" };
+    if (authorized(req)) {
+      data.tools = listedTools().map((t) => t.name);
+    }
+    send(res, 200, { ok: true, data }, req);
     return;
   }
 
@@ -236,6 +249,14 @@ export async function handle(req: IncomingMessage, res: ServerResponse): Promise
 }
 
 async function main(): Promise<void> {
+  if (bridgeRequireAuth() && !bridgeToken()) {
+    console.error(
+      "JOB_MCP_HTTP_REQUIRE_AUTH=1 is set but JOB_MCP_HTTP_TOKEN is missing. " +
+        "Set a long random bearer token before exposing the bridge (e.g. via cloudflared)."
+    );
+    process.exit(1);
+  }
+
   // Initialise the DB and (defensively) the MCP server factory so any startup
   // errors surface immediately.
   openDb();
@@ -257,12 +278,14 @@ async function main(): Promise<void> {
     const host = addr && typeof addr === "object" ? `http://${addr.address}:${addr.port}` : "?";
     process.stdout.write(
       `job-application-mcp HTTP bridge listening on ${host}\n` +
-        `  GET  /health        — list available tools\n` +
+        `  GET  /health        — liveness (tool list only when bearer authorized)\n` +
         `  GET  /detect        — system report (bridge + AI + data state)\n` +
         `  GET  /settings      — current AI settings (key masked)\n` +
         `  POST /settings      — apply AI settings (applies live, no restart)\n` +
         `  POST /call          — invoke a tool: { "name", "arguments" }\n` +
-        (TOKEN ? "  auth: Bearer token required (JOB_MCP_HTTP_TOKEN)\n" : "  auth: none (set JOB_MCP_HTTP_TOKEN to require a bearer token)\n")
+        (bridgeToken() || bridgeRequireAuth()
+          ? "  auth: Bearer token required (JOB_MCP_HTTP_TOKEN)\n"
+          : "  auth: none (set JOB_MCP_HTTP_TOKEN to require a bearer token)\n")
     );
   });
 
