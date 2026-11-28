@@ -38,7 +38,8 @@ flowchart TB
     Access[Access or Bearer]
   end
   subgraph laptop [Windows 11 laptop]
-    Tunnel[cloudflared service]
+    Sync[edge-sync.mjs]
+    Tunnel[cloudflared optional]
     Bridge[HTTP bridge :8787]
     SQLite[(SQLite JOB_MCP_DATA_DIR)]
     PW[Playwright worker]
@@ -47,28 +48,28 @@ flowchart TB
   Pages --> Worker
   Worker --> R2
   Worker --> KV
-  Worker -->|"laptop online"| Tunnel
-  Tunnel --> Bridge
+  Sync -->|poll HTTPS| Worker
+  Sync --> Bridge
+  Tunnel -.->|debug only| Bridge
   Bridge --> SQLite
   Bridge --> PW
-  Bridge -->|"sync status"| Worker
+  Bridge -->|"phase 2+ push status"| Worker
   Worker --> Pages
 ```
 
-### Ingress when laptop is asleep or tunnel down
+### Ingress when laptop is asleep or offline
 
-1. User uploads PDF/DOCX on Pages → Worker writes object to **R2** (`incoming/{uploadId}/file`) and metadata to **KV** (`pending_uploads`).
-2. User clicks **Apply** on a job row → Worker appends command to **KV** (`pending_apply:{jobId}`) or Durable Object queue (stronger ordering).
-3. Laptop **sync loop** (inside bridge or a small `sync-worker.mjs`):
-   - `GET /edge/pull` over tunnel → download new uploads to `data/incoming/`, call `parse_cv`, acknowledge in KV.
-   - Pull apply commands → `enqueue_apply` / `start_campaign` locally.
-   - `POST /edge/push` → job cards, queue status, match scores for Pages.
+1. User uploads PDF/DOCX on Pages → Worker writes object to **R2** and metadata to **KV** (`upload:{id}`).
+2. User clicks **Apply** on a job row → Worker stores intent in **KV** (`apply:{id}`).
+3. When the laptop is back, **`npm run edge:sync`** (`scripts/edge-sync.mjs`):
+   - `GET /api/sync/pending` → `GET /api/sync/download/:id` → `parse_cv` on the loopback bridge.
+   - Pending applies → `start_campaign` on the bridge.
+   - `POST /api/sync/ack` after successful local handling.
+4. Pages shows buffered status from Worker; laptop→edge status push lands in a later phase (`/edge/push`).
 
-4. Worker always returns **202 Accepted** for ingest; Pages polls or uses SSE/WebSocket for status (Worker or Durable Object).
+## Cloudflare components
 
-## Cloudflare components (new — not in repo yet)
-
-### A. Pages (`portal/` or separate repo)
+### A. Pages (`edge/pages/`)
 
 Three views (from your spec):
 
@@ -76,31 +77,35 @@ Three views (from your spec):
 2. **Search results** — read-only list from laptop (`list_job_inbox` / custom `list_matched_jobs`); scores from existing match pipeline.
 3. **Queue tracker** — mirror `list_apply_queue` statuses (`Queued` ≈ `ready`, `Applying`, `Applied` ≈ `done`, `Needs Manual Review` ≈ `paused`, `Failed`).
 
-Auth: **Cloudflare Access** or shared **Bearer** (same pattern as `JOB_MCP_HTTP_TOKEN`).
+Auth: **Cloudflare Access** or shared **Bearer** (`EDGE_API_TOKEN` on Worker routes).
 
-### B. Worker + R2 + KV (zero-drop buffer)
+### B. Worker + R2 + KV (zero-drop buffer) — Phase 1 in repo
 
 | Store | Contents |
 | --- | --- |
 | **R2** | Raw resume bytes, optional redacted exports |
 | **KV** | Upload metadata, pending apply payloads, last-sync cursor, laptop `last_seen` |
 
-Do **not** run Playwright or JobSpy on Workers — only buffer and proxy.
+Implemented under `edge/worker/`. Do **not** run Playwright or JobSpy on Workers — only buffer and serve sync APIs.
 
-### C. Tunnel (`cloudflared` on Windows)
+### C. Tunnel (`cloudflared` on Windows) — optional, high risk
 
-- Public hostname: e.g. `api.jobs.yourdomain.com` → `http://127.0.0.1:8787`
-- Install as Windows service (NSSM or `cloudflared service install`)
-- Bridge keeps `JOB_MCP_HTTP_TOKEN`; Worker adds **second** token for edge→laptop calls if needed
+**Default hybrid sync does not need an inbound tunnel** (`edge-sync.mjs` polls the public Worker).
+
+If you still publish the loopback bridge:
+
+1. Set a long random `JOB_MCP_HTTP_TOKEN` and `JOB_MCP_HTTP_REQUIRE_AUTH=1` (bridge refuses to start without a token).
+2. Put **Cloudflare Access** in front of the tunnel hostname (bearer alone is not enough for a public URL — tunnel traffic hits the bridge as `127.0.0.1`, so IP checks cannot distinguish it from local callers).
+3. Without both Access and a token, internet clients could reach `POST /call` and `POST /settings`; `GET /health` only lists tools when the bearer is valid.
 
 ### D. Laptop supervision
 
 | Service | Role |
 | --- | --- |
-| `cloudflared` | Tunnel |
+| `cloudflared` | Optional tunnel (debug); not required for edge sync |
 | HTTP bridge | `npm run serve:http` or Electron desktop (already forks bridge) |
 | Playwright worker | On demand or after `start_campaign` |
-| Optional sync agent | Polls Cloudflare Worker when tunnel is up |
+| Sync agent (`edge:sync`) | Polls the public Worker API (no tunnel required) |
 
 Register for **auto-restart on boot** (Task Scheduler / NSSM).
 
@@ -110,19 +115,18 @@ These wrap existing MCP tools — no duplicate business logic:
 
 | Endpoint | Behavior |
 | --- | --- |
-| `POST /edge/ingest-resume` | Save file under `data/incoming/`, `202` + id |
-| `POST /edge/sync/pull` | Laptop fetches KV pending items (Worker implements) |
-| `POST /edge/sync/push` | Laptop pushes jobs + queue snapshot JSON |
-| `GET /health` | Already exists; add `tunnel_ok`, `last_sync` |
+| `POST /edge/ingest-resume` | Save file under `data/incoming/`, `202` + id (Phase 1 uses Worker + sync instead) |
+| `POST /edge/sync/push` | Laptop pushes jobs + queue snapshot JSON (phase 2+) |
+| `GET /health` | Liveness; add `last_sync` when sync agent reports in |
 
-Long work stays **async**: ingest returns immediately; `parse_resume` / `search_jobs` / `auto_apply` run in the existing SQLite-backed queue (same as `apply_queue` + campaign worker).
+Long work stays **async**: ingest returns immediately; `parse_cv` / `start_campaign` / auto-apply run in the existing SQLite-backed queue (same as `apply_queue` + campaign worker).
 
 ## Fail-safe behaviors
 
 | Failure | Behavior |
 | --- | --- |
 | Laptop sleep | R2/KV hold uploads and Apply clicks; sync on wake |
-| Tunnel drop | Pages show “Local engine offline”; buffer on edge |
+| Tunnel drop | Pages still accept uploads; sync uses public Worker URL, not the tunnel |
 | CAPTCHA / login | `pause_for_human` + notification (desktop); status **Needs Manual Review** in UI |
 | Mid-application crash | Queue item stays `applying`/`paused`; worker retries from `list_apply_queue` |
 | Anti-bot | No stealth bypass in core; user completes step, resume queue |
@@ -131,28 +135,31 @@ Long work stays **async**: ingest returns immediately; `parse_resume` / `search_
 
 - Résumés and applications remain on disk under `JOB_MCP_DATA_DIR` (laptop).
 - R2 is a **transit buffer** — define retention (e.g. delete object after laptop ACK + 7 days).
-- Encrypt R2 at rest (Cloudflare default); Access on Pages and Worker routes.
+- Encrypt R2 at rest (Cloudflare default); **Cloudflare Access** on Pages, Worker, and **any tunnel hostname** that reaches the HTTP bridge.
+- Bridge: `JOB_MCP_HTTP_TOKEN` + `JOB_MCP_HTTP_REQUIRE_AUTH=1` before `cloudflared`; `/health` tool enumeration requires the same bearer as `/call`.
 - Align with AGPL/local-first: **edge code open**; no requirement to use paid Cloudflare beyond what you choose.
 
 ## Implementation phases
 
 | Phase | Deliverable |
 | --- | --- |
-| **0** | This doc + tunnel runbook (Windows 11) |
-| **1** | Worker: upload → R2, list pending; Pages upload UI |
-| **2** | Laptop `sync-agent` (pull uploads → `parse_cv`, push profile to Worker) |
-| **3** | Pages job list + Apply → KV command; laptop `enqueue_apply` / `start_campaign` |
+| **0** | This doc + [CLOUDFLARE_WINDOWS_SETUP.md](./CLOUDFLARE_WINDOWS_SETUP.md) |
+| **1** (in repo) | `edge/worker` (R2 + KV + sync APIs), `edge/pages` upload/apply MVP, `scripts/edge-sync.mjs`, `src/edge/local-ingest.ts` |
+| **2** | Laptop push: profile + job snapshots to Worker for Pages views 2–3 |
+| **3** | Pages job list + live queue tracker |
 | **4** | Status sync (`list_apply_queue` → Pages tracker) |
 | **5** | Hardening: DO queue, idempotency keys, retention policies |
 
-**Parallel track:** merge [PR #13](https://github.com/firyomaefx/job-application-mcp/pull/13) for desktop campaign + Playwright hardening — laptop UX works **without** Cloudflare until Phase 1 ships.
+**Repo paths (Phase 1):** Worker routes `/api/resume`, `/api/apply`, `/api/sync/pending|download|ack`; laptop runs `npm run edge:sync` on a schedule.
 
-## Decisions needed
+Laptop campaign UX works **without** Cloudflare (desktop wizard + Playwright).
 
-1. **Hostname & Cloudflare account** — Pages + Worker + R2 in one account?
-2. **Parser on laptop** — keep `parse_cv` (Node) vs add PyMuPDF sidecar (your spec mention was cut off).
-3. **Sync direction** — laptop polls Worker (simpler, works through NAT) vs Worker pushes to tunnel (needs laptop always reachable).
-4. **Single user vs multi-tenant** — one tunnel token vs per-user Access (affects KV key layout).
+## Decisions (chosen defaults)
+
+1. **Account layout** — one Cloudflare account; Pages + Worker + R2 + KV (you replace placeholder IDs in `wrangler.jsonc`).
+2. **Parser on laptop** — **`parse_cv` (Node)**; no FastAPI/PyMuPDF sidecar in v1.
+3. **Sync direction** — **laptop polls** the public Worker (`JOB_MCP_EDGE_URL`); tunnel optional for remote bridge access only.
+4. **Tenancy** — **single-user** Bearer (`EDGE_API_TOKEN` + `JOB_MCP_EDGE_TOKEN`); multi-user later via Access + per-user KV prefixes.
 
 ## Out of scope (per product rules)
 
